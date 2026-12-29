@@ -52,6 +52,19 @@ footer{color:#7f9184;text-align:center;padding:25px 0 115px;font-size:12px}
  <label class="field wide">نبذة مختصرة<textarea name="description" maxlength="260" placeholder="نبذة تعريفية عن الكتاب"></textarea></label>
  <div class="wide"><button class="primary" type="submit">حفظ الكتاب</button></div>
  </form></div>
+ <div class="panel" id="chapterAdminPanel">
+  <div class="eyebrow">إدارة المحتوى الصوتي</div><h2>إضافة فصل وتسجيل صوتي</h2>
+  <div class="notice">اختر كتاباً، ثم أضف عنوان الفصل ورقم ترتيبه وارفع ملفه الصوتي. يُحفظ الفصل كمسودة حتى تنشره.</div>
+  <form id="chapterForm" class="formgrid">
+   <label class="field wide">الكتاب<select name="book_id" id="chapterBook" required><option value="">حمّل قائمة الكتب أولاً</option></select></label>
+   <label class="field">رقم الفصل<input name="chapter_number" type="number" min="1" step="1" required></label>
+   <label class="field">عنوان الفصل<input name="title" maxlength="140" required placeholder="مثال: المقدمة"></label>
+   <label class="field wide">الملف الصوتي<input name="audio_file" type="file" accept="audio/*" required></label>
+   <div class="wide"><button class="primary" type="submit">رفع الفصل وحفظه</button></div>
+  </form>
+  <h3>فصول الكتاب المحدد</h3><div id="chapterAdminList" class="notice">اختر كتاباً لعرض فصوله.</div>
+  <h3>الكتب وحالة النشر</h3><div id="adminBooksList" class="notice">جارٍ تحميل الكتب...</div>
+ </div>
 </section>
 </main>
 <footer>رِواية — مشروع مكتبة صوتية عربية · المحتوى الصوتي يُضاف بعد التحقق من الحقوق والمصدر.</footer>
@@ -164,8 +177,76 @@ render();
     msg.textContent='حُفظ الكتاب كمسودة. انشره بعد مراجعة المحتوى من قاعدة البيانات.';
     oldSubmit.reset();
   },true);
+  // RIWAYA chapter and audio management
+  const chapterForm=document.getElementById('chapterForm');
+  const chapterBook=document.getElementById('chapterBook');
+  const chapterAdminList=document.getElementById('chapterAdminList');
+  const adminBooksList=document.getElementById('adminBooksList');
+  async function loadAdminBooks(){
+    const {data,error}=await client.from('books').select('id,title,status').order('created_at',{ascending:false});
+    if(error){adminBooksList.textContent='تعذر تحميل الكتب: '+error.message;return;}
+    chapterBook.innerHTML='<option value="">اختر الكتاب</option>'+(data||[]).map(b=>'<option value="'+esc(b.id)+'">'+esc(b.title)+' — '+(b.status==='published'?'منشور':'مسودة')+'</option>').join('');
+    adminBooksList.innerHTML=(data||[]).length?(data||[]).map(b=>'<div style="display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #ffffff18"><span>'+esc(b.title)+' — '+(b.status==='published'?'منشور':'مسودة')+'</span>'+(b.status==='published'?'':'<button class="listen" data-publish-book="'+esc(b.id)+'">نشر الكتاب</button>')+'</div>').join(''):'لا توجد كتب بعد.';
+    if(chapterBook.value) await loadAdminChapters();
+  }
+  async function loadAdminChapters(){
+    const bookId=chapterBook.value;
+    if(!bookId){chapterAdminList.textContent='اختر كتاباً لعرض فصوله.';return;}
+    const {data,error}=await client.from('chapters').select('id,chapter_number,title,status,audio_path').eq('book_id',bookId).order('chapter_number');
+    if(error){chapterAdminList.textContent='تعذر تحميل الفصول: '+error.message;return;}
+    chapterAdminList.innerHTML=(data||[]).length?(data||[]).map(ch=>'<div style="display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #ffffff18"><span>'+ch.chapter_number+'. '+esc(ch.title)+' — '+(ch.status==='published'?'منشور':'مسودة')+'</span>'+(ch.status==='published'?'':'<button class="listen" data-publish-chapter="'+esc(ch.id)+'">نشر الفصل</button>')+'</div>').join(''):'لا توجد فصول لهذا الكتاب بعد.';
+  }
+  chapterBook.addEventListener('change',loadAdminChapters);
+  chapterForm.addEventListener('submit',async e=>{
+    e.preventDefault();
+    const {data:{user}}=await client.auth.getUser();
+    if(!user){msg.textContent='سجّل الدخول بحساب المدير أولاً.';return;}
+    const f=new FormData(chapterForm), file=f.get('audio_file');
+    if(!file||!file.size){msg.textContent='اختر ملفاً صوتياً أولاً.';return;}
+    if(file.size>100*1024*1024){msg.textContent='حجم الملف أكبر من 100 ميغابايت.';return;}
+    const bookId=f.get('book_id');
+    const safeName=file.name.replace(/[^a-zA-Z0-9._-]/g,'_');
+    const path=bookId+'/'+Date.now()+'-'+safeName;
+    msg.textContent='جارٍ رفع الملف الصوتي...';
+    const {error:uploadError}=await client.storage.from('riwaya-audio').upload(path,file,{contentType:file.type||'audio/mpeg',upsert:false});
+    if(uploadError){msg.textContent='تعذر رفع الصوت: '+uploadError.message;return;}
+    const {error:insertError}=await client.from('chapters').insert({book_id:bookId,chapter_number:Number(f.get('chapter_number')),title:f.get('title'),audio_path:path,status:'draft'});
+    if(insertError){await client.storage.from('riwaya-audio').remove([path]);msg.textContent='تم رفع الملف لكن تعذر حفظ الفصل: '+insertError.message;return;}
+    chapterForm.reset();chapterBook.value=bookId;
+    msg.textContent='تم رفع الفصل وحفظه كمسودة.';
+    await loadAdminChapters();
+  });
+  document.getElementById('chapterAdminPanel').addEventListener('click',async e=>{
+    const publishChapter=e.target.closest('[data-publish-chapter]');
+    const publishBook=e.target.closest('[data-publish-book]');
+    if(publishChapter){
+      const {error}=await client.from('chapters').update({status:'published'}).eq('id',publishChapter.dataset.publishChapter);
+      msg.textContent=error?'تعذر نشر الفصل: '+error.message:'تم نشر الفصل.';
+      await loadAdminChapters();
+    }
+    if(publishBook){
+      const {error}=await client.from('books').update({status:'published'}).eq('id',publishBook.dataset.publishBook);
+      msg.textContent=error?'تعذر نشر الكتاب: '+error.message:'تم نشر الكتاب.';
+      await loadAdminBooks();await loadBooks();
+    }
+  });
+  const originalPlayBook=playBook;
+  playBook=async function(id){
+    const {data:chapters,error}=await client.from('chapters').select('id,title,audio_path,chapter_number').eq('book_id',id).eq('status','published').order('chapter_number');
+    if(error||!chapters||!chapters.length){originalPlayBook(id);return;}
+    const ch=chapters[0];
+    const {data:urlData,error:urlError}=await client.storage.from('riwaya-audio').createSignedUrl(ch.audio_path,3600);
+    if(urlError){msg.textContent='تعذر تجهيز رابط الاستماع: '+urlError.message;return;}
+    if(currentAudio){currentAudio.pause();currentAudio=null;}
+    const book=books.find(b=>b.id===id);
+    $('#trackTitle').textContent=(book?book.title+' — ':'')+ch.title;
+    $('#trackAuthor').textContent='الفصل '+ch.chapter_number;
+    currentAudio=new Audio(urlData.signedUrl);
+    currentAudio.play().then(()=>{$('#playerStatus').textContent='يعمل الآن';$('#playBtn').textContent='Ⅱ';}).catch(()=>$('#playerStatus').textContent='تعذر تشغيل الملف');
+  };
   await refreshUser();
   await loadBooks();
+  await loadAdminBooks();
   client.auth.onAuthStateChange(()=>{setTimeout(async()=>{await refreshUser();await loadBooks();},0);});
 })();
 </script>
